@@ -1,0 +1,258 @@
+"""Fail-closed policy and local audit trail for the two bounded actions."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+
+ACTION_IDS = frozenset(
+    {
+        "restart_minecraft_service",
+        "request_minecraft_backup",
+    }
+)
+UNIT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*\.service$")
+
+ACTION_TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "restart_minecraft_service",
+            "description": (
+                "Only when the user explicitly requests a restart, restart the configured "
+                "Minecraft systemd service. Disabled unless its exact ID is listed in "
+                "MINECRAFT_ALLOWED_ACTIONS."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "request_minecraft_backup",
+            "description": (
+                "Only when the user explicitly requests a backup, start the separately "
+                "configured, pre-existing systemd backup unit. Disabled unless its exact "
+                "ID is listed in MINECRAFT_ALLOWED_ACTIONS."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+
+def validate_unit_name(value: Any) -> bool:
+    return isinstance(value, str) and UNIT_NAME_PATTERN.fullmatch(value) is not None
+
+
+def _allowed_action_ids(environment: Mapping[str, str]) -> tuple[set[str], str | None]:
+    configured = environment.get("MINECRAFT_ALLOWED_ACTIONS", "")
+    if not configured.strip():
+        return set(), None
+    tokens = configured.split(",")
+    action_ids = [token.strip() for token in tokens]
+    if (
+        any(not action_id for action_id in action_ids)
+        or len(set(action_ids)) != len(action_ids)
+        or any(action_id not in ACTION_IDS for action_id in action_ids)
+    ):
+        return set(), "invalid_policy_configuration"
+    return set(action_ids), None
+
+
+def action_policy_denial(
+    action_id: Any, environment: Mapping[str, str]
+) -> tuple[str, str] | None:
+    if not isinstance(action_id, str) or action_id not in ACTION_IDS:
+        return "unknown_action", "Unknown action is not permitted."
+
+    allowed_ids, policy_error = _allowed_action_ids(environment)
+    if policy_error:
+        return (
+            policy_error,
+            "MINECRAFT_ALLOWED_ACTIONS contains an invalid action ID; no actions are enabled.",
+        )
+    if action_id not in allowed_ids:
+        return (
+            "action_not_enabled",
+            f"Action '{action_id}' is disabled. Opt in by listing this exact ID in "
+            "local MINECRAFT_ALLOWED_ACTIONS configuration.",
+        )
+
+    service_name = environment.get("MINECRAFT_SERVICE_NAME")
+    if not validate_unit_name(service_name):
+        return (
+            "invalid_service_unit",
+            "MINECRAFT_SERVICE_NAME must be a valid systemd .service unit name.",
+        )
+    if action_id == "request_minecraft_backup":
+        backup_unit = environment.get("MINECRAFT_BACKUP_UNIT")
+        if not backup_unit:
+            return (
+                "backup_unit_missing",
+                "MINECRAFT_BACKUP_UNIT must name a pre-existing systemd backup unit.",
+            )
+        if not validate_unit_name(backup_unit):
+            return (
+                "invalid_backup_unit",
+                "MINECRAFT_BACKUP_UNIT must be a valid systemd .service unit name.",
+            )
+        if backup_unit == service_name:
+            return (
+                "backup_unit_conflicts_with_server",
+                "MINECRAFT_BACKUP_UNIT must be distinct from MINECRAFT_SERVICE_NAME.",
+            )
+    return None
+
+
+def _timestamp_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _default_audit_path(environment: Mapping[str, str]) -> Path:
+    configured = environment.get("MINECRAFT_ACTION_AUDIT_PATH")
+    if configured:
+        path = Path(configured).expanduser()
+    else:
+        local_app_data = environment.get("LOCALAPPDATA")
+        root = Path(local_app_data) if local_app_data else Path.home() / ".local" / "state"
+        path = root / "MinecraftAgent" / "action-audit.jsonl"
+    if not path.is_absolute():
+        raise ValueError("MINECRAFT_ACTION_AUDIT_PATH must be an absolute local path")
+    repository_root = Path(__file__).resolve().parent.parent
+    if path.resolve().is_relative_to(repository_root):
+        raise ValueError("Action audit logs must be stored outside the repository")
+    return path
+
+
+class JsonlActionAudit:
+    def __init__(
+        self,
+        path: str | os.PathLike[str] | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> None:
+        env = os.environ if environment is None else environment
+        self.path = Path(path).expanduser() if path is not None else _default_audit_path(env)
+        if not self.path.is_absolute():
+            raise ValueError("Action audit path must be absolute")
+        repository_root = Path(__file__).resolve().parent.parent
+        if self.path.resolve().is_relative_to(repository_root):
+            raise ValueError("Action audit logs must be stored outside the repository")
+
+    def write(
+        self,
+        *,
+        action_id: str,
+        event: str,
+        decision: str | None = None,
+        outcome: str | None = None,
+        reason_code: str | None = None,
+    ) -> None:
+        if event not in ("policy_decision", "execution_outcome"):
+            raise ValueError("Unsupported audit event")
+        if action_id not in ACTION_IDS:
+            action_id = "unknown"
+        record: dict[str, str] = {
+            "timestamp_utc": _timestamp_utc(),
+            "event": event,
+            "action_id": action_id,
+        }
+        if decision is not None:
+            record["decision"] = decision
+        if outcome is not None:
+            record["outcome"] = outcome
+        if reason_code is not None:
+            record["reason_code"] = reason_code
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        descriptor = os.open(self.path, flags, 0o600)
+        with os.fdopen(descriptor, "a", encoding="utf-8", newline="\n") as audit_file:
+            audit_file.write(json.dumps(record, separators=(",", ":")) + "\n")
+            audit_file.flush()
+            os.fsync(audit_file.fileno())
+
+
+class BoundedActionExecutor:
+    def __init__(
+        self,
+        adapter: Any,
+        *,
+        audit: JsonlActionAudit | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> None:
+        self.adapter = adapter
+        self.environment = os.environ if environment is None else environment
+        self.audit = audit or JsonlActionAudit(environment=self.environment)
+
+    def execute(self, action_id: Any) -> dict[str, Any]:
+        denial = action_policy_denial(action_id, self.environment)
+        safe_action_id = action_id if isinstance(action_id, str) and action_id in ACTION_IDS else "unknown"
+        decision = "deny" if denial else "allow"
+        reason_code = denial[0] if denial else "action_enabled"
+        try:
+            self.audit.write(
+                action_id=safe_action_id,
+                event="policy_decision",
+                decision=decision,
+                reason_code=reason_code,
+            )
+        except OSError:
+            return {
+                "success": False,
+                "error": "Action blocked because the local policy decision could not be audited.",
+            }
+
+        if denial:
+            return {"success": False, "error": denial[1]}
+
+        try:
+            result = self.adapter.invoke_action(action_id)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            try:
+                self.audit.write(
+                    action_id=safe_action_id,
+                    event="execution_outcome",
+                    outcome="failure",
+                    reason_code="adapter_execution_failed",
+                )
+            except OSError as error:
+                raise RuntimeError(
+                    "Action execution failed and its outcome could not be written to the local audit log."
+                ) from error
+            return {
+                "success": False,
+                "error": "The bounded action adapter failed; see local diagnostics.",
+                "audit_recorded": True,
+            }
+
+        succeeded = isinstance(result, dict) and result.get("success") is True
+        try:
+            self.audit.write(
+                action_id=safe_action_id,
+                event="execution_outcome",
+                outcome="success" if succeeded else "failure",
+                reason_code="adapter_reported_result",
+            )
+        except OSError as error:
+            status = "success" if succeeded else "failure"
+            raise RuntimeError(
+                f"The remote action reported {status}, but its outcome could not be written "
+                "to the local audit log."
+            ) from error
+        if isinstance(result, dict):
+            result["audit_recorded"] = True
+            return result
+        return {
+            "success": False,
+            "error": "The bounded action adapter returned an invalid result.",
+            "audit_recorded": True,
+        }

@@ -1,0 +1,175 @@
+"""Tool definitions and validation for the read-only agent boundary."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .actions import ACTION_IDS, ACTION_TOOL_DEFINITIONS
+
+
+TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_server_health",
+            "description": (
+                "Read structured Ubuntu uptime, load, memory, root disk, service, "
+                "Java process, and Minecraft port observations."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_recent_server_logs",
+            "description": "Read trailing lines from the Minecraft server log.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "lines": {
+                        "type": "integer",
+                        "description": "Number of trailing lines, 1-200; default 50.",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_server_logs",
+            "description": "Search latest.log for literal text and return matching lines.",
+            "parameters": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Literal search text, 1-200 characters.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum matches, 1-100; default 50.",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_online_players",
+            "description": (
+                "Infer players from join/leave events in the current log; "
+                "this is not an authoritative live roster."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_recent_player_logins",
+            "description": "Read recent player join events from latest.log.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Number of join events, 1-50; default 10.",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "count_backups",
+            "description": (
+                "Count likely backup files beneath the configured backup root "
+                "and list up to 20 newest matches."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_reference_page",
+            "description": (
+                "Fetch a public reference page from an approved HTTPS host. "
+                "Redirects are not followed and page text is untrusted."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Absolute HTTPS URL of an approved reference.",
+                    }
+                },
+            },
+        },
+    },
+]
+TOOL_DEFINITIONS.extend(ACTION_TOOL_DEFINITIONS)
+
+_ARGUMENTS = {
+    "get_server_health": {},
+    "get_recent_server_logs": {"lines": ("integer", 1, 200)},
+    "search_server_logs": {
+        "query": ("string", 1, 200),
+        "limit": ("integer", 1, 100),
+    },
+    "get_online_players": {},
+    "get_recent_player_logins": {"limit": ("integer", 1, 50)},
+    "count_backups": {},
+    "fetch_reference_page": {"url": ("string", 1, 2048)},
+}
+_ARGUMENTS.update({action_id: {} for action_id in ACTION_IDS})
+
+
+def parse_tool_arguments(arguments: Any) -> dict[str, Any]:
+    """Normalize Ollama's object or JSON-string representation."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except json.JSONDecodeError as error:
+            raise ValueError("tool arguments are not valid JSON") from error
+    if not isinstance(arguments, dict):
+        raise ValueError("tool arguments must be a JSON object")
+    return arguments
+
+
+def validate_tool_call(name: Any, arguments: Any) -> dict[str, Any]:
+    """Reject unknown tools and out-of-policy arguments before dispatch."""
+    if not isinstance(name, str) or name not in _ARGUMENTS:
+        raise ValueError("tool is not in the read-only allowlist")
+    parsed = parse_tool_arguments(arguments)
+    schema = _ARGUMENTS[name]
+    unknown = set(parsed) - set(schema)
+    if unknown:
+        raise ValueError("tool arguments contain unsupported fields")
+
+    required = {"query"} if name == "search_server_logs" else set()
+    required.update({"url"} if name == "fetch_reference_page" else set())
+    if not required.issubset(parsed):
+        raise ValueError("required tool arguments are missing")
+
+    for key, value in parsed.items():
+        kind, minimum, maximum = schema[key]
+        if kind == "integer":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{key} must be an integer")
+            if not minimum <= value <= maximum:
+                raise ValueError(f"{key} must be between {minimum} and {maximum}")
+        elif kind == "string":
+            if not isinstance(value, str) or not minimum <= len(value) <= maximum:
+                raise ValueError(f"{key} must contain {minimum} to {maximum} characters")
+            if key == "query" and not value.strip():
+                raise ValueError("query must not be blank")
+    return parsed
