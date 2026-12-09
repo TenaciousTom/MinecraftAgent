@@ -37,6 +37,23 @@ class ToolPolicyTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 validate_tool_call(name, {})
 
+    def test_whitelist_tool_arguments_require_valid_minecraft_usernames(self):
+        self.assertEqual(
+            validate_tool_call(
+                "add_whitelist_entry", {"username": "Player_1"}
+            ),
+            {"username": "Player_1"},
+        )
+        for name, arguments in (
+            ("add_whitelist_entry", {}),
+            ("remove_whitelist_entry", {"username": "player;op"}),
+            ("remove_whitelist_entry", {"username": "Player", "command": "list"}),
+        ):
+            with self.subTest(name=name, arguments=arguments), self.assertRaises(
+                ValueError
+            ):
+                validate_tool_call(name, arguments)
+
     def test_reference_url_policy_rejects_non_https_and_host_confusion(self):
         for url in (
             "http://minecraft.wiki/",
@@ -251,6 +268,57 @@ class AdapterContractTests(unittest.TestCase):
         )
         self.assertEqual(invalid_backup.returncode, 0, invalid_backup.stderr)
         self.assertIn("valid pre-existing", json.loads(invalid_backup.stdout)["error"])
+
+    def test_powershell_whitelist_policy_rejects_before_ssh(self):
+        executable = shutil.which("pwsh") or shutil.which("powershell")
+        if not executable:
+            self.skipTest("PowerShell is not installed")
+        env = os.environ.copy()
+        env.update(
+            {
+                "MINECRAFT_ALLOWED_ACTIONS": "add_whitelist_entry",
+                "MINECRAFT_SSH_ALIAS": "testalias",
+                "MINECRAFT_RCON_PORT": "25575",
+                "MINECRAFT_RCON_PASSWORD": "",
+            }
+        )
+
+        def invoke(request, action_env):
+            return subprocess.run(
+                [
+                    executable,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-File",
+                    str(ADAPTER_PATH),
+                ],
+                input=json.dumps(request),
+                capture_output=True,
+                text=True,
+                env=action_env,
+                timeout=10,
+                check=False,
+            )
+
+        request = {
+            "version": 1,
+            "operation": "action",
+            "action_id": "add_whitelist_entry",
+            "arguments": {"username": "player;op"},
+        }
+        invalid_name = invoke(request, env)
+        self.assertEqual(invalid_name.returncode, 0, invalid_name.stderr)
+        self.assertIn("username", json.loads(invalid_name.stdout)["error"])
+
+        request["arguments"]["username"] = "ValidName"
+        missing_secret = invoke(request, env)
+        self.assertEqual(missing_secret.returncode, 0, missing_secret.stderr)
+        self.assertIn("MINECRAFT_RCON_PASSWORD", json.loads(missing_secret.stdout)["error"])
+
+        env["MINECRAFT_ALLOWED_ACTIONS"] = ""
+        disabled = invoke(request, env)
+        self.assertEqual(disabled.returncode, 0, disabled.stderr)
+        self.assertIn("disabled", json.loads(disabled.stdout)["error"])
 
     def test_powershell_accepts_empty_health_arguments_before_connection_validation(self):
         executable = shutil.which("pwsh") or shutil.which("powershell")

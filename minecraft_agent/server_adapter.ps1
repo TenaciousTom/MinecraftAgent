@@ -1,6 +1,7 @@
 $ErrorActionPreference = "Stop"
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Import-Module (Join-Path $PSScriptRoot "rcon.psm1") -Force
 
 function Get-ObjectProperty {
     param([object]$Object, [string]$Name)
@@ -24,6 +25,13 @@ function Test-RemotePath {
 
 function Invoke-RemoteFixedCommand {
     param([string]$Command)
+    if (-not (Get-Command ssh.exe -ErrorAction SilentlyContinue)) {
+        return @{
+            success = $false
+            exit_code = 127
+            output = "OpenSSH client ssh.exe was not found on PATH. Install the Windows OpenSSH Client."
+        }
+    }
     $Output = & ssh.exe $script:SshAlias $Command 2>&1
     $ExitCode = $LASTEXITCODE
     $Text = (@($Output | ForEach-Object { [string]$_ }) -join "`n")
@@ -43,6 +51,18 @@ function Invoke-RemoteEncodedFixedCommand {
     return Invoke-RemoteFixedCommand -Command "printf %s $EncodedCommand | base64 -d | sh"
 }
 
+function Get-Whitelist {
+    $Result = Invoke-RconCommand "whitelist list"
+    if (-not $Result.success) {
+        return $Result
+    }
+    return @{
+        success = $true
+        source = "Minecraft Java whitelist via loopback-only SSH/RCON"
+        output = $Result.output
+    }
+}
+
 function Get-ServerHealth {
     $Command = @'
 awk '{printf "uptime_seconds=%.0f\n", $1}' /proc/uptime
@@ -60,12 +80,17 @@ if command -v ss >/dev/null 2>&1; then ss -H -ltn 'sport = :25565' 2>/dev/null |
 
 function Test-SystemdServiceUnit {
     param([string]$Value)
-    return $Value -cmatch '^[A-Za-z0-9][A-Za-z0-9_.@:-]*\.service$'
+    return $Value -cmatch '\A[A-Za-z0-9][A-Za-z0-9_.@:-]*\.service\z'
 }
 
 function Get-ActionPolicyError {
     param([string]$ActionId)
-    $KnownActionIds = @("restart_minecraft_service", "request_minecraft_backup")
+    $KnownActionIds = @(
+        "restart_minecraft_service",
+        "request_minecraft_backup",
+        "add_whitelist_entry",
+        "remove_whitelist_entry"
+    )
     if ($KnownActionIds -cnotcontains $ActionId) {
         return "Unknown action is not permitted."
     }
@@ -88,9 +113,11 @@ function Get-ActionPolicyError {
         return "Action '$ActionId' is disabled; opt in by listing this exact ID in MINECRAFT_ALLOWED_ACTIONS."
     }
 
-    $script:ServiceName = $env:MINECRAFT_SERVICE_NAME
-    if (-not (Test-SystemdServiceUnit $script:ServiceName)) {
-        return "MINECRAFT_SERVICE_NAME must be a valid systemd .service unit name."
+    if ($ActionId -in @("restart_minecraft_service", "request_minecraft_backup")) {
+        $script:ServiceName = $env:MINECRAFT_SERVICE_NAME
+        if (-not (Test-SystemdServiceUnit $script:ServiceName)) {
+            return "MINECRAFT_SERVICE_NAME must be a valid systemd .service unit name."
+        }
     }
     if ($ActionId -eq "request_minecraft_backup") {
         $script:BackupUnit = $env:MINECRAFT_BACKUP_UNIT
@@ -100,6 +127,9 @@ function Get-ActionPolicyError {
         if ($script:BackupUnit -ceq $script:ServiceName) {
             return "MINECRAFT_BACKUP_UNIT must be distinct from MINECRAFT_SERVICE_NAME."
         }
+    }
+    if ($ActionId -in @("add_whitelist_entry", "remove_whitelist_entry")) {
+        return Get-RconConfigurationError
     }
     return $null
 }
@@ -111,8 +141,21 @@ function Invoke-BoundedAction {
             Where-Object { $_.MemberType -eq "NoteProperty" } |
             ForEach-Object { $_.Name }
     )
-    if ($ArgumentNames.Count -gt 0) {
+    $IsWhitelistAction = $ActionId -in @("add_whitelist_entry", "remove_whitelist_entry")
+    if (($IsWhitelistAction -and
+            ($ArgumentNames.Count -ne 1 -or $ArgumentNames[0] -cne "username")) -or
+        (-not $IsWhitelistAction -and $ArgumentNames.Count -gt 0)) {
         return @{ success = $false; action_id = $ActionId; error = "Bounded actions do not accept arguments." }
+    }
+    if ($IsWhitelistAction) {
+        $Username = Get-ObjectProperty $Arguments "username"
+        if ($Username -isnot [string] -or $Username -cnotmatch '\A[A-Za-z0-9_]{3,16}\z') {
+            return @{
+                success = $false
+                action_id = $ActionId
+                error = "username must contain 3 to 16 ASCII letters, digits, or underscores."
+            }
+        }
     }
     $PolicyError = Get-ActionPolicyError $ActionId
     if ($PolicyError) {
@@ -120,7 +163,7 @@ function Invoke-BoundedAction {
     }
     $script:SshAlias = $env:MINECRAFT_SSH_ALIAS
     if ([string]::IsNullOrWhiteSpace($script:SshAlias) -or
-        $script:SshAlias -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') {
+        $script:SshAlias -notmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z') {
         return @{ success = $false; action_id = $ActionId; error = "Set MINECRAFT_SSH_ALIAS to a valid SSH config alias." }
     }
 
@@ -138,7 +181,7 @@ else
 fi
 '@
         $Command = $Command.Replace("__SERVICE__", $QuotedService)
-    } else {
+    } elseif ($ActionId -eq "request_minecraft_backup") {
         $QuotedBackupUnit = Get-PosixQuotedArgument $script:BackupUnit
         $Command = @'
 if ! /usr/bin/systemctl cat __BACKUP_UNIT__ >/dev/null 2>&1; then
@@ -158,6 +201,62 @@ else
 fi
 '@
         $Command = $Command.Replace("__BACKUP_UNIT__", $QuotedBackupUnit)
+    } else {
+        $Verb = if ($ActionId -eq "add_whitelist_entry") { "add" } else { "remove" }
+        $RconResult = Invoke-RconCommand "whitelist $Verb $Username"
+        if (-not $RconResult.success) {
+            return @{
+                success = $false
+                action_id = $ActionId
+                error = $RconResult.error
+            }
+        }
+        $Whitelist = Get-Whitelist
+        if (-not $Whitelist.success) {
+            return @{
+                success = $false
+                action_id = $ActionId
+                error = "RCON accepted the whitelist command, but the resulting whitelist could not be verified."
+            }
+        }
+        $WhitelistText = [string]$Whitelist.output
+        $NoPlayers = $WhitelistText -cmatch '\AThere are no whitelisted players\.?\z'
+        $ListMatch = [regex]::Match(
+            $WhitelistText,
+            '\AThere are [0-9]+ whitelisted players?:\s*(.*?)\z',
+            [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+        )
+        if (-not $NoPlayers -and -not $ListMatch.Success) {
+            return @{
+                success = $false
+                action_id = $ActionId
+                error = "RCON accepted the whitelist command, but the whitelist response format was not recognized."
+            }
+        }
+        $ListedNames = @()
+        if ($ListMatch.Success -and -not [string]::IsNullOrWhiteSpace($ListMatch.Groups[1].Value)) {
+            $ListedNames = @(
+                $ListMatch.Groups[1].Value -split "," |
+                    ForEach-Object { $_.Trim() } |
+                    Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+            )
+        }
+        $IsPresent = $ListedNames -contains $Username
+        $DesiredPresence = $ActionId -eq "add_whitelist_entry"
+        if ($IsPresent -ne $DesiredPresence) {
+            return @{
+                success = $false
+                action_id = $ActionId
+                error = "The whitelist command returned, but the requested username state was not confirmed."
+            }
+        }
+        return @{
+            success = $true
+            action_id = $ActionId
+            output = $RconResult.output
+            verified_username = $Username
+            whitelisted = $IsPresent
+        }
     }
 
     $Result = Invoke-RemoteFixedCommand -Command $Command
@@ -325,6 +424,7 @@ function Get-ObservationArgumentError {
         get_online_players = @()
         get_recent_player_logins = @("limit")
         count_backups = @()
+        list_whitelist = @()
     }
     if (-not $AllowedArguments.ContainsKey($Operation)) {
         return "Unknown read-only operation."
@@ -380,6 +480,7 @@ function Invoke-Observation {
             }
             return Get-BackupInventory
         }
+        "list_whitelist" { return Get-Whitelist }
     }
 }
 
@@ -413,7 +514,7 @@ try {
         } else {
             $script:SshAlias = $env:MINECRAFT_SSH_ALIAS
             if ([string]::IsNullOrWhiteSpace($script:SshAlias) -or
-                $script:SshAlias -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') {
+                $script:SshAlias -notmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]*\z') {
                 throw "Set MINECRAFT_SSH_ALIAS to a valid SSH config alias."
             }
             $script:ServiceName = $env:MINECRAFT_SERVICE_NAME
@@ -421,7 +522,16 @@ try {
                 -not (Test-SystemdServiceUnit $script:ServiceName)) {
                 throw "Set MINECRAFT_SERVICE_NAME to a valid systemd .service unit name."
             }
+            if ($Request.operation -eq "list_whitelist") {
+                $RconConfigurationError = Get-RconConfigurationError
+                if ($RconConfigurationError) {
+                    $Result = @{ success = $false; error = $RconConfigurationError }
+                } else {
+                    $Result = Invoke-Observation ([string]$Request.operation) $Request.arguments
+                }
+            } else {
             $Result = Invoke-Observation ([string]$Request.operation) $Request.arguments
+            }
         }
     }
 } catch {

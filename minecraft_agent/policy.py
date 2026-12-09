@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .actions import ACTION_IDS, ACTION_TOOL_DEFINITIONS
+from .actions import ACTION_IDS, ACTION_TOOL_DEFINITIONS, validate_minecraft_username
 
 
 TOOL_DEFINITIONS = [
@@ -98,6 +98,26 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "list_whitelist",
+            "description": "Read the current Java server whitelist through the configured loopback-only RCON tunnel.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "discover_ftb_evolution2_versions",
+            "description": (
+                "Read official FTB Evolution 2 release metadata and the versioned "
+                "Linux server installer link. This only discovers versions; it does "
+                "not download, stage, or apply an update."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "fetch_reference_page",
             "description": (
                 "Fetch a public reference page from an approved HTTPS host. "
@@ -128,9 +148,20 @@ _ARGUMENTS = {
     "get_online_players": {},
     "get_recent_player_logins": {"limit": ("integer", 1, 50)},
     "count_backups": {},
+    "list_whitelist": {},
+    "discover_ftb_evolution2_versions": {},
     "fetch_reference_page": {"url": ("string", 1, 2048)},
 }
-_ARGUMENTS.update({action_id: {} for action_id in ACTION_IDS})
+_ARGUMENTS.update(
+    {
+        action_id: (
+            {"username": ("minecraft_username", 3, 16)}
+            if action_id in ("add_whitelist_entry", "remove_whitelist_entry")
+            else {}
+        )
+        for action_id in ACTION_IDS
+    }
+)
 
 
 def parse_tool_arguments(arguments: Any) -> dict[str, Any]:
@@ -148,7 +179,7 @@ def parse_tool_arguments(arguments: Any) -> dict[str, Any]:
 def validate_tool_call(name: Any, arguments: Any) -> dict[str, Any]:
     """Reject unknown tools and out-of-policy arguments before dispatch."""
     if not isinstance(name, str) or name not in _ARGUMENTS:
-        raise ValueError("tool is not in the read-only allowlist")
+        raise ValueError("tool is not in the allowlist")
     parsed = parse_tool_arguments(arguments)
     schema = _ARGUMENTS[name]
     unknown = set(parsed) - set(schema)
@@ -157,6 +188,11 @@ def validate_tool_call(name: Any, arguments: Any) -> dict[str, Any]:
 
     required = {"query"} if name == "search_server_logs" else set()
     required.update({"url"} if name == "fetch_reference_page" else set())
+    required.update(
+        {"username"}
+        if name in ("add_whitelist_entry", "remove_whitelist_entry")
+        else set()
+    )
     if not required.issubset(parsed):
         raise ValueError("required tool arguments are missing")
 
@@ -172,4 +208,9 @@ def validate_tool_call(name: Any, arguments: Any) -> dict[str, Any]:
                 raise ValueError(f"{key} must contain {minimum} to {maximum} characters")
             if key == "query" and not value.strip():
                 raise ValueError("query must not be blank")
+        elif kind == "minecraft_username":
+            if not validate_minecraft_username(value):
+                raise ValueError(
+                    "username must contain 3 to 16 ASCII letters, digits, or underscores"
+                )
     return parsed

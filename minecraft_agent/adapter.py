@@ -9,10 +9,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .actions import ACTION_IDS, action_policy_denial
+from .actions import ACTION_IDS, action_policy_denial, rcon_configuration_denial
+from .resources import resource_path
 
 
-ADAPTER_PATH = Path(__file__).with_name("server_adapter.ps1")
+ADAPTER_PATH = resource_path("minecraft_agent", "server_adapter.ps1")
 REMOTE_OPERATIONS = {
     "get_server_health",
     "get_recent_server_logs",
@@ -20,6 +21,7 @@ REMOTE_OPERATIONS = {
     "get_online_players",
     "get_recent_player_logins",
     "count_backups",
+    "list_whitelist",
 }
 
 
@@ -40,15 +42,22 @@ class PowerShellAdapter:
             raise ValueError("operation is not in the remote read-only allowlist")
         if not isinstance(arguments, dict):
             raise ValueError("adapter arguments must be an object")
+        if operation == "list_whitelist":
+            denial = rcon_configuration_denial(os.environ)
+            if denial:
+                return {"success": False, "error": denial[1]}
 
         return self._invoke_request(
             {"version": 1, "operation": operation, "arguments": arguments}
         )
 
-    def invoke_action(self, action_id: str) -> dict[str, Any]:
+    def invoke_action(
+        self, action_id: str, arguments: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        action_arguments = {} if arguments is None else arguments
         if not isinstance(action_id, str) or action_id not in ACTION_IDS:
             raise ValueError("action is not in the bounded action allowlist")
-        denial = action_policy_denial(action_id, os.environ)
+        denial = action_policy_denial(action_id, os.environ, action_arguments)
         if denial:
             raise ValueError(denial[1])
         return self._invoke_request(
@@ -56,7 +65,7 @@ class PowerShellAdapter:
                 "version": 1,
                 "operation": "action",
                 "action_id": action_id,
-                "arguments": {},
+                "arguments": action_arguments,
             }
         )
 

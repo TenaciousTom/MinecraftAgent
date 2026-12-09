@@ -20,6 +20,37 @@ The Ollama endpoint defaults to
 `MINECRAFT_OLLAMA_URL`, it must still be a local `/api/chat` endpoint; the
 agent will not send prompts or server observations to a remote model endpoint.
 
+## Build a standalone Windows executable
+
+On Windows, install Python 3.10+ and run these commands from the repository
+root in PowerShell:
+
+```powershell
+python -m pip install -r requirements-build.txt
+.\scripts\build_windows.ps1
+```
+
+The build produces `dist\MinecraftAgent.exe`; `build\`, `dist\`, Python bytecode,
+and caches are ignored by Git. The executable bundles the Python application,
+Python runtime, PowerShell adapter, and local knowledge/playbooks/reference
+documents. PyInstaller is needed only to build it and is not required on
+machines that run the executable.
+
+The executable does **not** bundle or install Ollama, the selected model,
+PowerShell, OpenSSH, SSH config/keys, or Minecraft server settings. Install and
+configure those separately on the target machine. Set the same process-local
+environment variables described below before launching the executable. No
+credentials or local settings are included in the executable, and bounded
+actions remain disabled unless their exact IDs are explicitly opted in.
+
+Run the packaged CLI:
+
+```powershell
+.\dist\MinecraftAgent.exe --help
+.\dist\MinecraftAgent.exe "How is the server doing?"
+.\dist\MinecraftAgent.exe --interactive
+```
+
 ## Configure the adapter
 
 Set these variables in the local shell before running the CLI:
@@ -39,12 +70,13 @@ PowerShell is not discoverable as `pwsh` or `powershell`.
 
 The adapter contract is one JSON request on stdin with `version: 1`,
 `operation`, and an `arguments` object; it emits one JSON object on stdout.
-Only fixed observation names or the two fixed action IDs are accepted; action
-requests have no caller-supplied arguments.
+Only fixed observation names or exact bounded action IDs are accepted. Restart
+and backup actions take no caller-supplied arguments; whitelist mutations accept
+only one validated Java username.
 
 ## Optional bounded actions
 
-Restart and backup actions are disabled by default. Keep
+Restart, backup, and whitelist mutation actions are disabled by default. Keep
 `MINECRAFT_ALLOWED_ACTIONS` unset or empty for read-only use. To opt in, set
 only the exact action IDs you want enabled:
 
@@ -55,6 +87,9 @@ $env:MINECRAFT_ALLOWED_ACTIONS = "restart_minecraft_service"
 # Optional: opt in to starting the configured, pre-existing backup unit instead:
 # $env:MINECRAFT_BACKUP_UNIT = "minecraft-backup.service"
 # $env:MINECRAFT_ALLOWED_ACTIONS = "request_minecraft_backup"
+
+# Optional: enable only the specific whitelist mutations you need.
+# $env:MINECRAFT_ALLOWED_ACTIONS = "add_whitelist_entry,remove_whitelist_entry"
 
 # Optional absolute local path; default is under LOCALAPPDATA (or ~/.local/state).
 # $env:MINECRAFT_ACTION_AUDIT_PATH = "$env:LOCALAPPDATA\MinecraftAgent\action-audit.jsonl"
@@ -79,8 +114,53 @@ it fails without prompting.
 Every action policy decision and execution outcome is appended to a local
 JSONL audit file. Records contain only the fixed action ID, timestamp, decision
 or outcome, and a reason code; they do not include SSH aliases, unit names,
-credentials, or command output. The audit file must be outside the repository.
+credentials, usernames, or command output. The audit file must be outside the repository.
 If the policy decision cannot be audited, the action is not sent.
+
+### Java whitelist via RCON
+
+`list_whitelist` is read-only. Adding or removing an entry is available only
+through the exact `add_whitelist_entry` or `remove_whitelist_entry` opt-in IDs
+above, and only for a username of 3-16 ASCII letters, digits, or underscores.
+The tool accepts no command, port, or unit from the model.
+
+Enable RCON in the Java server configuration and set the matching port and
+password in the agent process environment:
+
+```powershell
+$env:MINECRAFT_RCON_PORT = "25575"
+# Set MINECRAFT_RCON_PASSWORD from a local secret manager; do not put it in a
+# repository file, command history, action audit, or shared environment file.
+```
+
+Configure the server firewall to deny public access to the RCON port. The
+adapter opens a short-lived SSH tunnel bound on the local machine to
+`127.0.0.1` and connects through it only to `127.0.0.1:<configured RCON port>`
+on the server. It validates the configured port, SSH alias, and local secret
+before opening the tunnel. RCON is not forwarded on a public interface. If the
+password or RCON listener is missing/unreachable, whitelist operations fail
+closed with setup guidance; no server action is attempted.
+
+Whitelist changes are audited by action ID and outcome only; usernames and the
+RCON password are not written to the audit file.
+
+## FTB Evolution 2 version discovery
+
+The read-only `discover_ftb_evolution2_versions` tool is pinned to official FTB
+pack ID 135 and reads the official version metadata. Set
+`MINECRAFT_FTB_VERSION` to the exact installed release name if you want the
+result to indicate whether that version appears in the official release list.
+Discovery reports explicit version names and IDs; it never upgrades to
+"latest".
+
+FTB documents its versioned Linux server installer on the
+[official Evolution 2 server-files page](https://www.feed-the-beast.com/modpacks/server-files/linux/135-ftb-evolution-2).
+The download is an executable server installer, and the inspected official
+metadata does not publish a checksum for that installer artifact. Therefore
+this milestone performs discovery only: it does not download, run, stage, or
+apply the installer, restart the server, or claim rollback support. Applying a
+pack update requires a verifiable installer artifact and a separate,
+backup-first transactional workflow.
 
 Then ask a question:
 
@@ -128,13 +208,16 @@ provider.
 - Bounded recent log lines, literal log search, recent join events, and a
   current-log join/leave player inference.
 - A bounded backup-file inventory under the configured root.
+- Java whitelist listing over the loopback-only SSH/RCON tunnel.
+- FTB Evolution 2 official release/version metadata (discovery only).
 - Public reference text from an approved HTTPS host list; redirects are not
   followed, response size is capped, and fetched text is treated as untrusted.
 
-Other than the two opt-in actions, operations are read-only. No operation
-creates backup files directly, changes users/modpacks/OS settings, executes
-arbitrary commands, or provides unrestricted SSH access. The optional backup
-action only starts a separately configured backup unit. The backup inventory
+Other than the four opt-in actions, operations are read-only. Whitelist
+add/remove are limited to one validated username each. No operation changes
+modpacks or OS settings, executes arbitrary commands, or provides unrestricted
+SSH access. The optional backup action only starts a separately configured
+backup unit. The backup inventory
 is not an integrity/restore check, and player presence is not queried from the
 live server.
 

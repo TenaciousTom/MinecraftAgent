@@ -1,9 +1,22 @@
 # MinecraftAgent
 
-A local, read-only Minecraft server assistant. Python owns the CLI, local Ollama
+A local Minecraft server assistant. Python owns the CLI, local Ollama
 conversation, tool policy, and public-reference fetching. Remote observations
 are delegated through a narrowly scoped PowerShell adapter that accepts and
 returns JSON; it does not accept arbitrary shell commands.
+
+## Windows standalone build
+
+From a Windows PowerShell prompt, install the build-only dependency and create
+a single-file executable:
+
+```powershell
+python -m pip install -r requirements-build.txt
+.\scripts\build_windows.ps1
+```
+
+The executable is written to `dist\MinecraftAgent.exe`. See
+[the setup guide](docs/setup.md) for runtime prerequisites and usage.
 
 ## Setup
 
@@ -17,14 +30,16 @@ stored in this repository.
 python -m minecraft_agent "How is the server doing?"
 ```
 
-Only read-only health, log, player-log inference, and backup-inventory
-observations are available. The inferred player roster comes from log events,
-not a live query; backup inventory does not verify backup integrity.
+Read-only health, logs, player-log inference, backup inventory, whitelist
+listing, and official FTB Evolution 2 version discovery are available. The
+inferred player roster comes from log events, not a live query; backup inventory
+does not verify backup integrity.
 
-Two bounded action tools are present but disabled unless their exact action
-IDs are explicitly enabled in local configuration. See the setup guide for
-the required pre-existing backup unit, noninteractive least-privilege sudo,
-and local audit log. No arbitrary commands or paths are accepted.
+Four bounded action tools (restart, backup request, and whitelist add/remove)
+are disabled unless their exact action IDs are explicitly enabled in local
+configuration. See the setup guide for their prerequisites and local audit
+log. No arbitrary commands or paths are accepted. FTB version discovery does
+not download or apply an update.
 
 Run the focused tests with:
 

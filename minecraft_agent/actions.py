@@ -1,4 +1,4 @@
-"""Fail-closed policy and local audit trail for the two bounded actions."""
+"""Fail-closed policy and local audit trail for bounded actions."""
 
 from __future__ import annotations
 
@@ -15,9 +15,13 @@ ACTION_IDS = frozenset(
     {
         "restart_minecraft_service",
         "request_minecraft_backup",
+        "add_whitelist_entry",
+        "remove_whitelist_entry",
     }
 )
 UNIT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*\.service$")
+MINECRAFT_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_]{3,16}$")
+SSH_ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 ACTION_TOOL_DEFINITIONS = [
     {
@@ -44,11 +48,111 @@ ACTION_TOOL_DEFINITIONS = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_whitelist_entry",
+            "description": (
+                "Only when the user explicitly requests it, add the specified "
+                "validated Java username to the server whitelist. Disabled unless "
+                "this exact ID is listed in MINECRAFT_ALLOWED_ACTIONS."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["username"],
+                "properties": {
+                    "username": {
+                        "type": "string",
+                        "description": "Minecraft username (3-16 ASCII letters, digits, or underscores).",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remove_whitelist_entry",
+            "description": (
+                "Only when the user explicitly requests it, remove the specified "
+                "validated Java username from the server whitelist. Disabled unless "
+                "this exact ID is listed in MINECRAFT_ALLOWED_ACTIONS."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["username"],
+                "properties": {
+                    "username": {
+                        "type": "string",
+                        "description": "Minecraft username (3-16 ASCII letters, digits, or underscores).",
+                    }
+                },
+            },
+        },
+    },
 ]
 
 
 def validate_unit_name(value: Any) -> bool:
     return isinstance(value, str) and UNIT_NAME_PATTERN.fullmatch(value) is not None
+
+
+def validate_minecraft_username(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and MINECRAFT_USERNAME_PATTERN.fullmatch(value) is not None
+    )
+
+
+def rcon_configuration_denial(
+    environment: Mapping[str, str],
+) -> tuple[str, str] | None:
+    alias = environment.get("MINECRAFT_SSH_ALIAS", "")
+    if not isinstance(alias, str) or SSH_ALIAS_PATTERN.fullmatch(alias) is None:
+        return "invalid_ssh_alias", "Set MINECRAFT_SSH_ALIAS to a valid SSH config alias."
+    port = environment.get("MINECRAFT_RCON_PORT", "")
+    if not isinstance(port, str) or not re.fullmatch(r"[0-9]{1,5}", port):
+        return (
+            "invalid_rcon_port",
+            "Set MINECRAFT_RCON_PORT to the configured RCON port (1-65535).",
+        )
+    if not 1 <= int(port) <= 65535:
+        return (
+            "invalid_rcon_port",
+            "Set MINECRAFT_RCON_PORT to the configured RCON port (1-65535).",
+        )
+    password = environment.get("MINECRAFT_RCON_PASSWORD", "")
+    if (
+        not isinstance(password, str)
+        or not password
+        or len(password) > 1024
+        or "\x00" in password
+    ):
+        return (
+            "missing_rcon_secret",
+            "Set a valid local-only MINECRAFT_RCON_PASSWORD; it is sent only through the loopback SSH tunnel.",
+        )
+    return None
+
+
+def action_argument_denial(
+    action_id: Any, arguments: Any
+) -> tuple[str, str] | None:
+    if not isinstance(action_id, str) or action_id not in ACTION_IDS:
+        return "unknown_action", "Unknown action is not permitted."
+    expected = (
+        {"username"}
+        if action_id in ("add_whitelist_entry", "remove_whitelist_entry")
+        else set()
+    )
+    if not isinstance(arguments, dict) or set(arguments) != expected:
+        return "invalid_action_arguments", "Bounded action arguments are invalid."
+    if expected and not validate_minecraft_username(arguments.get("username")):
+        return (
+            "invalid_minecraft_username",
+            "username must contain 3 to 16 ASCII letters, digits, or underscores.",
+        )
+    return None
 
 
 def _allowed_action_ids(environment: Mapping[str, str]) -> tuple[set[str], str | None]:
@@ -67,10 +171,18 @@ def _allowed_action_ids(environment: Mapping[str, str]) -> tuple[set[str], str |
 
 
 def action_policy_denial(
-    action_id: Any, environment: Mapping[str, str]
+    action_id: Any,
+    environment: Mapping[str, str],
+    arguments: Any = None,
 ) -> tuple[str, str] | None:
     if not isinstance(action_id, str) or action_id not in ACTION_IDS:
         return "unknown_action", "Unknown action is not permitted."
+
+    argument_denial = action_argument_denial(
+        action_id, {} if arguments is None else arguments
+    )
+    if argument_denial:
+        return argument_denial
 
     allowed_ids, policy_error = _allowed_action_ids(environment)
     if policy_error:
@@ -86,7 +198,10 @@ def action_policy_denial(
         )
 
     service_name = environment.get("MINECRAFT_SERVICE_NAME")
-    if not validate_unit_name(service_name):
+    if (
+        action_id in ("restart_minecraft_service", "request_minecraft_backup")
+        and not validate_unit_name(service_name)
+    ):
         return (
             "invalid_service_unit",
             "MINECRAFT_SERVICE_NAME must be a valid systemd .service unit name.",
@@ -108,6 +223,10 @@ def action_policy_denial(
                 "backup_unit_conflicts_with_server",
                 "MINECRAFT_BACKUP_UNIT must be distinct from MINECRAFT_SERVICE_NAME.",
             )
+    if action_id in ("add_whitelist_entry", "remove_whitelist_entry"):
+        rcon_denial = rcon_configuration_denial(environment)
+        if rcon_denial:
+            return rcon_denial
     return None
 
 
@@ -193,8 +312,10 @@ class BoundedActionExecutor:
         self.environment = os.environ if environment is None else environment
         self.audit = audit or JsonlActionAudit(environment=self.environment)
 
-    def execute(self, action_id: Any) -> dict[str, Any]:
-        denial = action_policy_denial(action_id, self.environment)
+    def execute(
+        self, action_id: Any, arguments: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        denial = action_policy_denial(action_id, self.environment, arguments)
         safe_action_id = action_id if isinstance(action_id, str) and action_id in ACTION_IDS else "unknown"
         decision = "deny" if denial else "allow"
         reason_code = denial[0] if denial else "action_enabled"
@@ -215,7 +336,10 @@ class BoundedActionExecutor:
             return {"success": False, "error": denial[1]}
 
         try:
-            result = self.adapter.invoke_action(action_id)
+            if arguments:
+                result = self.adapter.invoke_action(action_id, arguments)
+            else:
+                result = self.adapter.invoke_action(action_id)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             try:
                 self.audit.write(
