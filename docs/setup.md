@@ -91,6 +91,10 @@ $env:MINECRAFT_ALLOWED_ACTIONS = "restart_minecraft_service"
 # Optional: enable only the specific whitelist mutations you need.
 # $env:MINECRAFT_ALLOWED_ACTIONS = "add_whitelist_entry,remove_whitelist_entry"
 
+# Optional: enable exact-version local FTB installer staging only.
+# $env:MINECRAFT_ALLOWED_ACTIONS = "stage_ftb_evolution2_update"
+# $env:MINECRAFT_UPDATE_STAGING_ROOT = "$env:LOCALAPPDATA\MinecraftAgent\ftb-staging"
+
 # Optional absolute local path; default is under LOCALAPPDATA (or ~/.local/state).
 # $env:MINECRAFT_ACTION_AUDIT_PATH = "$env:LOCALAPPDATA\MinecraftAgent\action-audit.jsonl"
 ```
@@ -144,23 +148,61 @@ closed with setup guidance; no server action is attempted.
 Whitelist changes are audited by action ID and outcome only; usernames and the
 RCON password are not written to the audit file.
 
-## FTB Evolution 2 version discovery
+## FTB Evolution 2 update discovery and staging
 
-The read-only `discover_ftb_evolution2_versions` tool is pinned to official FTB
-pack ID 135 and reads the official version metadata. Set
-`MINECRAFT_FTB_VERSION` to the exact installed release name if you want the
-result to indicate whether that version appears in the official release list.
-Discovery reports explicit version names and IDs; it never upgrades to
-"latest".
+The read-only `discover_ftb_evolution2_versions` tool and
+`--discover-ftb-updates` CLI command are pinned to official FTB pack ID 135.
+They list eligible stable releases and identify the newest one by FTB's
+published release timestamp. Set `MINECRAFT_FTB_VERSION` to the exact installed
+release name to compare it with the official list. Discovery never changes
+files or automatically selects an update for installation.
 
 FTB documents its versioned Linux server installer on the
 [official Evolution 2 server-files page](https://www.feed-the-beast.com/modpacks/server-files/linux/135-ftb-evolution-2).
-The download is an executable server installer, and the inspected official
-metadata does not publish a checksum for that installer artifact. Therefore
-this milestone performs discovery only: it does not download, run, stage, or
-apply the installer, restart the server, or claim rollback support. Applying a
-pack update requires a verifiable installer artifact and a separate,
-backup-first transactional workflow.
+The [official server guide](https://docs.feed-the-beast.com/docs/support/Guides/Server/)
+describes the installer as an executable that downloads, updates, and extracts
+pack files; FTB directs users to choose an explicit version and not rename the
+installer. The
+[installer README](https://raw.githubusercontent.com/FTBTeam/FTB-Server-Installer/main/README.md)
+documents `-pack`, `-version`, `-dir`, `-auto`, and `-validate`.
+
+To retrieve an exact release into a separate **local** staging directory, first
+review the discovery output, then explicitly enable the staging action and
+provide both the exact version and its paired official version ID:
+
+```powershell
+python -m minecraft_agent --discover-ftb-updates
+
+$env:MINECRAFT_UPDATE_STAGING_ROOT = "$env:LOCALAPPDATA\MinecraftAgent\ftb-staging"
+$env:MINECRAFT_ALLOWED_ACTIONS = "stage_ftb_evolution2_update"
+python -m minecraft_agent --stage-ftb-update 1.12.0 100663
+```
+
+Replace the example version and ID with the matching pair from discovery. The
+stager re-fetches official metadata and refuses a mismatched or non-release
+pair. It downloads only from the fixed FTB HTTPS version endpoint, rejects
+redirects, checks the expected attachment name, content type, size, ELF format,
+and supported Linux architecture, and atomically creates a version-specific
+staging folder containing the installer and a JSON manifest. It never accepts a
+URL or path from the model. The action is off unless its exact ID is present in
+`MINECRAFT_ALLOWED_ACTIONS`.
+
+**The staged installer is executable remote code and is not authenticated by a
+published FTB checksum or signature.** The SHA-256 in the manifest is calculated
+locally and detects later corruption; it does not prove publisher authenticity.
+The installer is stored as `.staged`, is never launched by this agent, and
+staging does not contact the configured Minecraft server or modify server
+files. Inspect the official release and installer separately before any manual
+use.
+
+Automatic deployment is deliberately not available. The managed server's
+actual filesystem layout, backup/restore guarantees, installer side effects,
+and safe configuration/world migration policy have not been established.
+Running the FTB installer in-place could replace managed files or damage
+world/config state, and an atomic rollback cannot be promised here. There is no
+`apply` action or automatic restart. Deployment requires a separate reviewed
+procedure with a verified artifact, a tested backup/restore, explicit file
+retention/merge rules, and a health-checked rollback plan.
 
 Then ask a question:
 
@@ -209,11 +251,13 @@ provider.
   current-log join/leave player inference.
 - A bounded backup-file inventory under the configured root.
 - Java whitelist listing over the loopback-only SSH/RCON tunnel.
-- FTB Evolution 2 official release/version metadata (discovery only).
+- FTB Evolution 2 official release/version discovery and opt-in local staging
+  of an exact-version installer (no installer execution or live deployment).
 - Public reference text from an approved HTTPS host list; redirects are not
   followed, response size is capped, and fetched text is treated as untrusted.
 
-Other than the four opt-in actions, operations are read-only. Whitelist
+Other than the five opt-in actions, operations are read-only. FTB staging is
+local-only and does not update the server. Whitelist
 add/remove are limited to one validated username each. No operation changes
 modpacks or OS settings, executes arbitrary commands, or provides unrestricted
 SSH access. The optional backup action only starts a separately configured

@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from .ftb import validate_ftb_version
+
 
 ACTION_IDS = frozenset(
     {
@@ -17,6 +19,7 @@ ACTION_IDS = frozenset(
         "request_minecraft_backup",
         "add_whitelist_entry",
         "remove_whitelist_entry",
+        "stage_ftb_evolution2_update",
     }
 )
 UNIT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*\.service$")
@@ -90,6 +93,33 @@ ACTION_TOOL_DEFINITIONS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "stage_ftb_evolution2_update",
+            "description": (
+                "Only when the user explicitly requests retrieval/staging of this "
+                "exact FTB Evolution 2 version, download its official version-pinned "
+                "Linux installer into local staging. This does not execute the "
+                "installer or modify/deploy to the live server. Disabled unless this "
+                "exact ID is listed in MINECRAFT_ALLOWED_ACTIONS."
+            ),
+            "parameters": {
+                "type": "object",
+                "required": ["version", "version_id"],
+                "properties": {
+                    "version": {
+                        "type": "string",
+                        "description": "Exact stable FTB Evolution 2 release name returned by official discovery.",
+                    },
+                    "version_id": {
+                        "type": "integer",
+                        "description": "Exact positive FTB release ID paired with the release name.",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 
@@ -143,15 +173,32 @@ def action_argument_denial(
     expected = (
         {"username"}
         if action_id in ("add_whitelist_entry", "remove_whitelist_entry")
+        else {"version", "version_id"}
+        if action_id == "stage_ftb_evolution2_update"
         else set()
     )
     if not isinstance(arguments, dict) or set(arguments) != expected:
         return "invalid_action_arguments", "Bounded action arguments are invalid."
-    if expected and not validate_minecraft_username(arguments.get("username")):
+    if action_id in ("add_whitelist_entry", "remove_whitelist_entry") and not validate_minecraft_username(
+        arguments.get("username")
+    ):
         return (
             "invalid_minecraft_username",
             "username must contain 3 to 16 ASCII letters, digits, or underscores.",
         )
+    if action_id == "stage_ftb_evolution2_update":
+        version = arguments.get("version")
+        version_id = arguments.get("version_id")
+        if (
+            not validate_ftb_version(version)
+            or not isinstance(version_id, int)
+            or isinstance(version_id, bool)
+            or version_id <= 0
+        ):
+            return (
+                "invalid_ftb_version",
+                "Staging requires an exact FTB release name and a positive version ID.",
+            )
     return None
 
 

@@ -54,6 +54,24 @@ class ToolPolicyTests(unittest.TestCase):
             ):
                 validate_tool_call(name, arguments)
 
+    def test_ftb_staging_requires_exact_version_and_positive_numeric_id(self):
+        self.assertEqual(
+            validate_tool_call(
+                "stage_ftb_evolution2_update",
+                {"version": "1.12.0", "version_id": 100663},
+            ),
+            {"version": "1.12.0", "version_id": 100663},
+        )
+        for arguments in (
+            {"version": "latest", "version_id": 100663},
+            {"version": "1.12.0", "version_id": True},
+            {"version": "1.12.0", "version_id": 0},
+            {"version": "1.12.0", "version_id": 100663, "url": "https://evil"},
+            {"version": "1.12.0"},
+        ):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                validate_tool_call("stage_ftb_evolution2_update", arguments)
+
     def test_reference_url_policy_rejects_non_https_and_host_confusion(self):
         for url in (
             "http://minecraft.wiki/",

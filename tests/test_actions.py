@@ -36,6 +36,7 @@ class BoundedActionPolicyTests(unittest.TestCase):
                 "request_minecraft_backup",
                 "add_whitelist_entry",
                 "remove_whitelist_entry",
+                "stage_ftb_evolution2_update",
             },
         )
         for unit in ("minecraft.service", "backup@nightly.service"):
@@ -163,6 +164,35 @@ class BoundedActionPolicyTests(unittest.TestCase):
             self.assertNotIn("fake-local-test-value", audit_text)
             self.assertNotIn("ValidName", audit_text)
 
+    def test_ftb_stage_requires_exact_opt_in_and_does_not_download_when_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            audit_path = Path(directory) / "actions.jsonl"
+            environment = action_environment(audit_path)
+            environment["MINECRAFT_UPDATE_STAGING_ROOT"] = str(
+                Path(directory) / "staging"
+            )
+            from minecraft_agent.ftb import FtbUpdateStagingAdapter
+
+            executor = BoundedActionExecutor(
+                FtbUpdateStagingAdapter(),
+                audit=JsonlActionAudit(audit_path),
+                environment=environment,
+            )
+            with patch("minecraft_agent.ftb._read_releases") as read_releases:
+                disabled = executor.execute(
+                    "stage_ftb_evolution2_update",
+                    {"version": "1.2.0", "version_id": 1003},
+                )
+                self.assertFalse(disabled["success"])
+                self.assertIn("disabled", disabled["error"])
+                read_releases.assert_not_called()
+                self.assertEqual(
+                    json.loads(audit_path.read_text(encoding="utf-8").splitlines()[0])[
+                        "action_id"
+                    ],
+                    "stage_ftb_evolution2_update",
+                )
+
     def test_invalid_action_policy_fails_closed_and_is_audited(self):
         with tempfile.TemporaryDirectory() as directory:
             audit_path = Path(directory) / "actions.jsonl"
@@ -260,6 +290,17 @@ class BoundedActionPolicyTests(unittest.TestCase):
 
 
 class ActionAdapterTests(unittest.TestCase):
+    def test_local_ftb_staging_action_never_reaches_powershell(self):
+        adapter = PowerShellAdapter(executable="pwsh")
+        with patch("minecraft_agent.adapter.subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "remote bounded action"):
+                adapter.invoke_action(
+                    "stage_ftb_evolution2_update",
+                    {"version": "1.2.0", "version_id": 1003},
+                )
+
+        run.assert_not_called()
+
     def test_unknown_and_disabled_action_calls_do_not_launch_process(self):
         adapter = PowerShellAdapter(executable="powershell.exe")
         with patch.dict(

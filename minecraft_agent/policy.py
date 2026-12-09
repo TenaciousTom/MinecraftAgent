@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from .actions import ACTION_IDS, ACTION_TOOL_DEFINITIONS, validate_minecraft_username
+from .ftb import validate_ftb_version
 
 
 TOOL_DEFINITIONS = [
@@ -157,6 +158,11 @@ _ARGUMENTS.update(
         action_id: (
             {"username": ("minecraft_username", 3, 16)}
             if action_id in ("add_whitelist_entry", "remove_whitelist_entry")
+            else {
+                "version": ("ftb_version", 1, 64),
+                "version_id": ("ftb_version_id", 1, 2147483647),
+            }
+            if action_id == "stage_ftb_evolution2_update"
             else {}
         )
         for action_id in ACTION_IDS
@@ -193,6 +199,11 @@ def validate_tool_call(name: Any, arguments: Any) -> dict[str, Any]:
         if name in ("add_whitelist_entry", "remove_whitelist_entry")
         else set()
     )
+    required.update(
+        {"version", "version_id"}
+        if name == "stage_ftb_evolution2_update"
+        else set()
+    )
     if not required.issubset(parsed):
         raise ValueError("required tool arguments are missing")
 
@@ -213,4 +224,12 @@ def validate_tool_call(name: Any, arguments: Any) -> dict[str, Any]:
                 raise ValueError(
                     "username must contain 3 to 16 ASCII letters, digits, or underscores"
                 )
+        elif kind == "ftb_version":
+            if not validate_ftb_version(value):
+                raise ValueError("version must be an exact FTB release name")
+        elif kind == "ftb_version_id":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError("version_id must be a positive FTB release ID")
+            if not minimum <= value <= maximum:
+                raise ValueError(f"{key} must be between {minimum} and {maximum}")
     return parsed

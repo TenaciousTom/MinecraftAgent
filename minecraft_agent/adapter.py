@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .actions import ACTION_IDS, action_policy_denial, rcon_configuration_denial
+from .actions import action_policy_denial, rcon_configuration_denial
 from .resources import resource_path
 
 
@@ -22,6 +22,12 @@ REMOTE_OPERATIONS = {
     "get_recent_player_logins",
     "count_backups",
     "list_whitelist",
+}
+REMOTE_ACTIONS = {
+    "restart_minecraft_service",
+    "request_minecraft_backup",
+    "add_whitelist_entry",
+    "remove_whitelist_entry",
 }
 
 
@@ -55,8 +61,8 @@ class PowerShellAdapter:
         self, action_id: str, arguments: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         action_arguments = {} if arguments is None else arguments
-        if not isinstance(action_id, str) or action_id not in ACTION_IDS:
-            raise ValueError("action is not in the bounded action allowlist")
+        if not isinstance(action_id, str) or action_id not in REMOTE_ACTIONS:
+            raise ValueError("action is not in the remote bounded action allowlist")
         denial = action_policy_denial(action_id, os.environ, action_arguments)
         if denial:
             raise ValueError(denial[1])
