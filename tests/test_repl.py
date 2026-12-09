@@ -83,6 +83,42 @@ class ConversationHistoryTests(unittest.TestCase):
 
 
 class InteractiveLoopTests(unittest.TestCase):
+    def test_ftb_deploy_command_uses_direct_console_flow_not_ollama(self):
+        inputs = iter(("/deploy-ftb 1.2.0 1003", "quit"))
+        outputs = []
+        with patch(
+            "minecraft_agent.agent.deploy_ftb_evolution2_update",
+            return_value={"success": False, "cancelled": True},
+        ) as deploy, patch("minecraft_agent.agent._ask_ollama") as ask:
+            result = run_interactive(
+                object(),
+                input_fn=lambda prompt: next(inputs),
+                output_fn=outputs.append,
+            )
+
+        self.assertEqual(result, 0)
+        deploy.assert_called_once()
+        self.assertEqual(deploy.call_args.args, ("1.2.0", 1003))
+        ask.assert_not_called()
+        self.assertIn("cancelled", outputs[-1])
+
+    def test_ftb_deploy_runtime_failure_is_reported_without_ollama_fallback(self):
+        inputs = iter(("/deploy-ftb 1.2.0 1003", "quit"))
+        errors = []
+        with patch(
+            "minecraft_agent.agent.deploy_ftb_evolution2_update",
+            side_effect=RuntimeError("adapter unavailable"),
+        ), patch("minecraft_agent.agent._ask_ollama") as ask:
+            result = run_interactive(
+                object(),
+                input_fn=lambda prompt: next(inputs),
+                error_fn=errors.append,
+            )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(errors, ["Error: adapter unavailable"])
+        ask.assert_not_called()
+
     def test_help_clear_exit_and_follow_up_history(self):
         inputs = iter(
             (

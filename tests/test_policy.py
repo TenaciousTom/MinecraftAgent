@@ -33,7 +33,14 @@ class ToolPolicyTests(unittest.TestCase):
             validate_tool_call("search_server_logs", {"query": " \t "})
 
     def test_rejects_unknown_and_mutating_tools(self):
-        for name in ("run_shell", "restart_server", "create_backup", "unknown"):
+        for name in (
+            "run_shell",
+            "restart_server",
+            "create_backup",
+            "deploy_ftb_evolution2_update",
+            "recover_ftb_evolution2_update",
+            "unknown",
+        ):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 validate_tool_call(name, {})
 

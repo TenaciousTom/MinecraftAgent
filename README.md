@@ -35,14 +35,14 @@ listing, and official FTB Evolution 2 version discovery are available. The
 inferred player roster comes from log events, not a live query; backup inventory
 does not verify backup integrity.
 
-Five bounded action tools (restart, backup request, whitelist add/remove, and
-exact-version FTB installer staging)
+Seven bounded action IDs (restart, backup request, whitelist add/remove, and
+exact-version FTB staging, deployment, and rollback recovery)
 are disabled unless their exact action IDs are explicitly enabled in local
 configuration. See the setup guide for their prerequisites and local audit
-log. No arbitrary commands or paths are accepted. FTB staging downloads the
-official exact-version installer to a separate local folder but never executes
-or deploys it; the installer has no published checksum/signature and no
-automated apply/rollback path is enabled.
+log. No arbitrary commands or paths are accepted. FTB deployment is a
+console-only workflow requiring an exact candidate and direct SHA-256
+confirmation; the fingerprint does not authenticate the publisher. It retains
+a full rollback backup and performs a bounded restart/health check.
 
 Run the focused tests with:
 

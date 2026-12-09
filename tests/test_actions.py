@@ -37,6 +37,8 @@ class BoundedActionPolicyTests(unittest.TestCase):
                 "add_whitelist_entry",
                 "remove_whitelist_entry",
                 "stage_ftb_evolution2_update",
+                "deploy_ftb_evolution2_update",
+                "recover_ftb_evolution2_update",
             },
         )
         for unit in ("minecraft.service", "backup@nightly.service"):
@@ -192,6 +194,59 @@ class BoundedActionPolicyTests(unittest.TestCase):
                     ],
                     "stage_ftb_evolution2_update",
                 )
+
+    def test_ftb_deployment_requires_exact_candidate_and_direct_confirmation(self):
+        digest = "a" * 64
+        transaction_id = f"ftb2-1003-{digest[:12]}-20261209T120000Z"
+        environment = {
+            "MINECRAFT_ALLOWED_ACTIONS": (
+                "deploy_ftb_evolution2_update,recover_ftb_evolution2_update"
+            ),
+            "MINECRAFT_SERVICE_NAME": "minecraft.service",
+            "MINECRAFT_SERVER_ROOT": "/home/test/server",
+            "MINECRAFT_BACKUP_ROOT": "/home/test/backups",
+            "MINECRAFT_UPDATE_REMOTE_ROOT": "/home/test/updates",
+        }
+        deploy_args = {
+            "version": "1.2.0",
+            "version_id": 1003,
+            "sha256": digest,
+            "confirmation": f"DEPLOY FTB EVO2 1.2.0 1003 SHA256:{digest}",
+        }
+        self.assertIsNone(
+            action_policy_denial(
+                "deploy_ftb_evolution2_update", environment, deploy_args
+            )
+        )
+        denied = action_policy_denial(
+            "deploy_ftb_evolution2_update",
+            {**environment, "MINECRAFT_ALLOWED_ACTIONS": ""},
+            deploy_args,
+        )
+        self.assertEqual(denied[0], "action_not_enabled")
+        self.assertEqual(
+            action_policy_denial(
+                "deploy_ftb_evolution2_update",
+                environment,
+                {**deploy_args, "confirmation": "yes"},
+            )[0],
+            "missing_direct_confirmation",
+        )
+        recovery_args = {
+            **deploy_args,
+            "transaction_id": transaction_id,
+            "confirmation": (
+                f"ROLLBACK FTB EVO2 1.2.0 1003 SHA256:{digest} "
+                f"TRANSACTION:{transaction_id}"
+            ),
+        }
+        self.assertIsNone(
+            action_policy_denial(
+                "recover_ftb_evolution2_update",
+                environment,
+                recovery_args,
+            )
+        )
 
     def test_invalid_action_policy_fails_closed_and_is_audited(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -408,6 +463,43 @@ class ActionAdapterTests(unittest.TestCase):
             },
         )
         self.assertTrue(result["success"])
+
+    def test_deployment_adapter_requires_and_forwards_exact_confirmation(self):
+        adapter = PowerShellAdapter(executable="powershell.exe")
+        digest = "a" * 64
+        confirmation = f"DEPLOY FTB EVO2 1.2.0 1003 SHA256:{digest}"
+        arguments = {
+            "version": "1.2.0",
+            "version_id": 1003,
+            "sha256": digest,
+            "confirmation": confirmation,
+        }
+        environment = {
+            "MINECRAFT_ALLOWED_ACTIONS": "deploy_ftb_evolution2_update",
+            "MINECRAFT_SERVICE_NAME": "minecraft.service",
+            "MINECRAFT_SERVER_ROOT": "/home/test/server",
+            "MINECRAFT_BACKUP_ROOT": "/home/test/backups",
+            "MINECRAFT_UPDATE_REMOTE_ROOT": "/home/test/updates",
+        }
+        with patch.dict(os.environ, environment), patch(
+            "minecraft_agent.adapter.subprocess.run"
+        ) as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = '{"success":true,"action_id":"deploy_ftb_evolution2_update"}'
+            run.return_value.stderr = ""
+            result = adapter.invoke_action("deploy_ftb_evolution2_update", arguments)
+            with self.assertRaisesRegex(ValueError, "confirmation"):
+                adapter.invoke_action(
+                    "deploy_ftb_evolution2_update",
+                    {**arguments, "confirmation": "yes"},
+                )
+
+        self.assertTrue(result["success"])
+        self.assertEqual(
+            json.loads(run.call_args.kwargs["input"])["arguments"],
+            arguments,
+        )
+        run.assert_called_once()
 
 
 if __name__ == "__main__":

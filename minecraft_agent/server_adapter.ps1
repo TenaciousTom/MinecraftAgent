@@ -51,6 +51,15 @@ function Invoke-RemoteEncodedFixedCommand {
     return Invoke-RemoteFixedCommand -Command "printf %s $EncodedCommand | base64 -d | sh"
 }
 
+function Invoke-RemoteBashEncodedFixedCommand {
+    param([string]$Command)
+    $Command = $Command.Replace("`r`n", "`n").Replace("`r", "`n")
+    $EncodedCommand = [Convert]::ToBase64String(
+        [System.Text.Encoding]::UTF8.GetBytes($Command)
+    )
+    return Invoke-RemoteFixedCommand -Command "printf %s $EncodedCommand | base64 -d | bash"
+}
+
 function Get-Whitelist {
     $Result = Invoke-RconCommand "whitelist list"
     if (-not $Result.success) {
@@ -89,7 +98,9 @@ function Get-ActionPolicyError {
         "restart_minecraft_service",
         "request_minecraft_backup",
         "add_whitelist_entry",
-        "remove_whitelist_entry"
+        "remove_whitelist_entry",
+        "deploy_ftb_evolution2_update",
+        "recover_ftb_evolution2_update"
     )
     if ($KnownActionIds -cnotcontains $ActionId) {
         return "Unknown action is not permitted."
@@ -113,10 +124,36 @@ function Get-ActionPolicyError {
         return "Action '$ActionId' is disabled; opt in by listing this exact ID in MINECRAFT_ALLOWED_ACTIONS."
     }
 
-    if ($ActionId -in @("restart_minecraft_service", "request_minecraft_backup")) {
+    if ($ActionId -in @(
+            "restart_minecraft_service",
+            "request_minecraft_backup",
+            "deploy_ftb_evolution2_update",
+            "recover_ftb_evolution2_update"
+        )) {
         $script:ServiceName = $env:MINECRAFT_SERVICE_NAME
         if (-not (Test-SystemdServiceUnit $script:ServiceName)) {
             return "MINECRAFT_SERVICE_NAME must be a valid systemd .service unit name."
+        }
+    }
+    if ($ActionId -in @("deploy_ftb_evolution2_update", "recover_ftb_evolution2_update")) {
+        if (-not (Test-RemotePath $env:MINECRAFT_SERVER_ROOT)) {
+            return "MINECRAFT_SERVER_ROOT must be a safe absolute path under /home."
+        }
+        if (-not (Test-RemotePath $env:MINECRAFT_BACKUP_ROOT)) {
+            return "MINECRAFT_BACKUP_ROOT must be a safe absolute path under /home."
+        }
+        if (-not (Test-RemotePath $env:MINECRAFT_UPDATE_REMOTE_ROOT)) {
+            return "MINECRAFT_UPDATE_REMOTE_ROOT must be a safe absolute path under /home."
+        }
+        $script:ServerRoot = $env:MINECRAFT_SERVER_ROOT
+        $script:BackupRoot = $env:MINECRAFT_BACKUP_ROOT
+        $script:UpdateRemoteRoot = $env:MINECRAFT_UPDATE_REMOTE_ROOT
+        $Port = $env:MINECRAFT_SERVER_PORT
+        if ([string]::IsNullOrWhiteSpace($Port)) {
+            $Port = "25565"
+        }
+        if ($Port -notmatch '\A[0-9]{1,5}\z' -or [int]$Port -lt 1 -or [int]$Port -gt 65535) {
+            return "MINECRAFT_SERVER_PORT must be an integer from 1 to 65535."
         }
     }
     if ($ActionId -eq "request_minecraft_backup") {
@@ -134,6 +171,193 @@ function Get-ActionPolicyError {
     return $null
 }
 
+function Get-FtbDeploymentCandidate {
+    param([object]$Arguments)
+    $Version = Get-ObjectProperty $Arguments "version"
+    $VersionId = Get-ObjectProperty $Arguments "version_id"
+    $Sha256 = Get-ObjectProperty $Arguments "sha256"
+    if ($Version -isnot [string] -or $Version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?\z' -or
+        $VersionId -isnot [int] -and $VersionId -isnot [long] -or $VersionId -lt 1 -or
+        $VersionId -gt 2147483647 -or $Sha256 -isnot [string] -or
+        $Sha256 -cnotmatch '\A[a-f0-9]{64}\z') {
+        throw "The exact FTB version, version ID, or staged SHA-256 is invalid."
+    }
+    $StagingRoot = $env:MINECRAFT_UPDATE_STAGING_ROOT
+    if ([string]::IsNullOrWhiteSpace($StagingRoot) -or -not [IO.Path]::IsPathRooted($StagingRoot)) {
+        throw "Set MINECRAFT_UPDATE_STAGING_ROOT to the local staged installer directory."
+    }
+    $StagingRoot = [IO.Path]::GetFullPath($StagingRoot)
+    $RepositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
+    if ($StagingRoot.StartsWith($RepositoryRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or
+        $StagingRoot.Equals($RepositoryRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "FTB staging must remain outside the repository."
+    }
+    $CandidateDirectory = Join-Path $StagingRoot "ftb-evolution-2\$VersionId"
+    $ManifestPath = Join-Path $CandidateDirectory "manifest.json"
+    $InstallerName = "serverinstall_135_$VersionId.staged"
+    $InstallerPath = Join-Path $CandidateDirectory $InstallerName
+    foreach ($Path in @($CandidateDirectory, $ManifestPath, $InstallerPath)) {
+        if (-not (Test-Path -LiteralPath $Path) -or
+            ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "The exact staged FTB installer and manifest were not found as regular local paths."
+        }
+    }
+    $Manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($Manifest.schema_version -ne 1 -or $Manifest.state -cne "staged_only" -or
+        $Manifest.pack_id -ne 135 -or $Manifest.version -cne $Version -or
+        $Manifest.version_id -ne $VersionId -or
+        $Manifest.installer_url -cne "https://api.feed-the-beast.com/v1/modpacks/public/modpack/135/$VersionId/server/linux" -or
+        $Manifest.staged_filename -cne $InstallerName -or
+        $Manifest.installer_architecture -notin @("x86_64", "aarch64") -or
+        $Manifest.official_checksum_available -ne $false -or
+        $Manifest.installer_sha256 -cne $Sha256) {
+        throw "The staged manifest does not describe this exact FTB candidate."
+    }
+    $File = Get-Item -LiteralPath $InstallerPath
+    if ($File.PSIsContainer -or $File.Length -ne [long]$Manifest.installer_size_bytes) {
+        throw "The staged installer size does not match its manifest."
+    }
+    $ActualHash = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ActualHash -cne $Sha256) {
+        throw "The staged installer changed; its SHA-256 no longer matches."
+    }
+    return @{
+        version = $Version
+        version_id = [long]$VersionId
+        sha256 = $Sha256
+        installer_path = $InstallerPath
+        installer_size_bytes = [long]$File.Length
+        installer_architecture = [string]$Manifest.installer_architecture
+    }
+}
+
+function New-FtbRemoteScript {
+    param([string]$Mode, [hashtable]$Candidate, [string]$TransactionId)
+    $TemplatePath = Join-Path $PSScriptRoot "ftb_deploy_remote.sh"
+    $Template = Get-Content -LiteralPath $TemplatePath -Raw -Encoding UTF8
+    $Replacements = @{
+        "__MODE__" = (Get-PosixQuotedArgument $Mode)
+        "__SERVER_ROOT__" = (Get-PosixQuotedArgument $script:ServerRoot)
+        "__BACKUP_ROOT__" = (Get-PosixQuotedArgument $script:BackupRoot)
+        "__UPDATE_ROOT__" = (Get-PosixQuotedArgument $script:UpdateRemoteRoot)
+        "__SERVICE__" = (Get-PosixQuotedArgument $script:ServiceName)
+        "__VERSION__" = (Get-PosixQuotedArgument $Candidate.version)
+        "__VERSION_ID__" = (Get-PosixQuotedArgument ([string]$Candidate.version_id))
+        "__SHA256__" = (Get-PosixQuotedArgument $Candidate.sha256)
+        "__ARCHITECTURE__" = (Get-PosixQuotedArgument $Candidate.installer_architecture)
+        "__INSTALLER_SIZE__" = (Get-PosixQuotedArgument ([string]$Candidate.installer_size_bytes))
+        "__SERVER_PORT__" = (Get-PosixQuotedArgument $script:ServerPort)
+        "__TRANSACTION_ID__" = (Get-PosixQuotedArgument $TransactionId)
+    }
+    foreach ($Key in $Replacements.Keys) {
+        $Template = $Template.Replace($Key, $Replacements[$Key])
+    }
+    return $Template
+}
+
+function Invoke-FtbDeploymentAction {
+    param([string]$ActionId, [object]$Arguments)
+    try {
+        $Candidate = Get-FtbDeploymentCandidate $Arguments
+        $Confirmation = Get-ObjectProperty $Arguments "confirmation"
+        if ($ActionId -eq "deploy_ftb_evolution2_update") {
+            $ExpectedConfirmation = "DEPLOY FTB EVO2 $($Candidate.version) $($Candidate.version_id) SHA256:$($Candidate.sha256)"
+        } else {
+            $ExpectedConfirmation = "ROLLBACK FTB EVO2 $($Candidate.version) $($Candidate.version_id) SHA256:$($Candidate.sha256) TRANSACTION:$(Get-ObjectProperty $Arguments 'transaction_id')"
+        }
+        if ($Confirmation -isnot [string] -or $Confirmation -cne $ExpectedConfirmation) {
+            throw "Exact direct console confirmation is required for this staged artifact."
+        }
+        $script:ServerPort = $env:MINECRAFT_SERVER_PORT
+        if ([string]::IsNullOrWhiteSpace($script:ServerPort)) {
+            $script:ServerPort = "25565"
+        }
+        if ($ActionId -eq "deploy_ftb_evolution2_update") {
+            $Timestamp = [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'")
+            $TransactionId = "ftb2-$($Candidate.version_id)-$($Candidate.sha256.Substring(0, 12))-$Timestamp"
+        } else {
+            $TransactionId = Get-ObjectProperty $Arguments "transaction_id"
+            $ExpectedPrefix = "ftb2-$($Candidate.version_id)-$($Candidate.sha256.Substring(0, 12))-"
+            if ($TransactionId -isnot [string] -or
+                $TransactionId -cnotmatch '\Aftb2-[1-9][0-9]*-[a-f0-9]{12}-[0-9]{8}T[0-9]{6}Z\z' -or
+                -not $TransactionId.StartsWith($ExpectedPrefix, [StringComparison]::Ordinal)) {
+                throw "Recovery transaction ID does not match the exact staged candidate."
+            }
+        }
+
+        if ($ActionId -eq "deploy_ftb_evolution2_update") {
+            $PreflightScript = New-FtbRemoteScript "preflight" $Candidate $TransactionId
+            $Preflight = Invoke-RemoteBashEncodedFixedCommand -Command $PreflightScript
+            if (-not $Preflight.success -or $Preflight.output -notmatch '(?m)^preflight_ok=true$') {
+                return @{
+                    success = $false
+                    action_id = $ActionId
+                    transaction_id = $TransactionId
+                    error = "Remote FTB preflight failed before the service was stopped."
+                    output = $Preflight.output
+                }
+            }
+            if (-not (Get-Command scp.exe -ErrorAction SilentlyContinue)) {
+                return @{
+                    success = $false
+                    action_id = $ActionId
+                    transaction_id = $TransactionId
+                    error = "OpenSSH scp.exe was not found; the server remains unchanged."
+                }
+            }
+            $RemoteInstaller = "$($script:SshAlias):$($script:UpdateRemoteRoot)/ftb-evolution-2/$TransactionId/installer.staged"
+            $ScpOutput = & scp.exe -B -- $Candidate.installer_path $RemoteInstaller 2>&1
+            $ScpExitCode = $LASTEXITCODE
+            if ($ScpExitCode -ne 0) {
+                return @{
+                    success = $false
+                    action_id = $ActionId
+                    transaction_id = $TransactionId
+                    error = "Staged installer transfer failed; no server files were changed."
+                    output = (@($ScpOutput | ForEach-Object { [string]$_ }) -join "`n")
+                }
+            }
+            $Mode = "deploy"
+        } else {
+            $Mode = "recover"
+        }
+
+        $Script = New-FtbRemoteScript $Mode $Candidate $TransactionId
+        $Result = Invoke-RemoteBashEncodedFixedCommand -Command $Script
+        $SuccessMarker = if ($Mode -eq "deploy") { '(?m)^deployment_success=true$' } else { '(?m)^recovery_success=true$' }
+        $Succeeded = [bool]($Result.success -and $Result.output -match $SuccessMarker)
+        $RollbackVerified = $Result.output -match '(?m)^rollback_state=verified$'
+        $State = if ($Succeeded) {
+            if ($Mode -eq "deploy") { "deployed" } else { "rolled_back" }
+        } elseif ($RollbackVerified) {
+            "rolled_back"
+        } else {
+            "recovery_required"
+        }
+        $ErrorMessage = if ($Succeeded) {
+            $null
+        } elseif ($RollbackVerified) {
+            "Deployment failed; the prior installation was restored and health-checked."
+        } else {
+            "FTB transaction did not reach a verified success state; inspect transaction state and use explicit recovery."
+        }
+        return @{
+            success = $Succeeded
+            state = $State
+            action_id = $ActionId
+            transaction_id = $TransactionId
+            output = $Result.output
+            error = $ErrorMessage
+        }
+    } catch {
+        return @{
+            success = $false
+            action_id = $ActionId
+            error = $_.Exception.Message
+        }
+    }
+}
+
 function Invoke-BoundedAction {
     param([string]$ActionId, [object]$Arguments)
     $ArgumentNames = @(
@@ -142,9 +366,18 @@ function Invoke-BoundedAction {
             ForEach-Object { $_.Name }
     )
     $IsWhitelistAction = $ActionId -in @("add_whitelist_entry", "remove_whitelist_entry")
-    if (($IsWhitelistAction -and
-            ($ArgumentNames.Count -ne 1 -or $ArgumentNames[0] -cne "username")) -or
-        (-not $IsWhitelistAction -and $ArgumentNames.Count -gt 0)) {
+    $ExpectedArgumentNames = @()
+    if ($IsWhitelistAction) {
+        $ExpectedArgumentNames = @("username")
+    } elseif ($ActionId -eq "stage_ftb_evolution2_update") {
+        $ExpectedArgumentNames = @("version", "version_id")
+    } elseif ($ActionId -eq "deploy_ftb_evolution2_update") {
+        $ExpectedArgumentNames = @("version", "version_id", "sha256", "confirmation")
+    } elseif ($ActionId -eq "recover_ftb_evolution2_update") {
+        $ExpectedArgumentNames = @("version", "version_id", "sha256", "transaction_id", "confirmation")
+    }
+    if ($ArgumentNames.Count -ne $ExpectedArgumentNames.Count -or
+        @($ArgumentNames | Where-Object { $_ -notin $ExpectedArgumentNames }).Count -gt 0) {
         return @{ success = $false; action_id = $ActionId; error = "Bounded actions do not accept arguments." }
     }
     if ($IsWhitelistAction) {
@@ -167,7 +400,9 @@ function Invoke-BoundedAction {
         return @{ success = $false; action_id = $ActionId; error = "Set MINECRAFT_SSH_ALIAS to a valid SSH config alias." }
     }
 
-    if ($ActionId -eq "restart_minecraft_service") {
+    if ($ActionId -in @("deploy_ftb_evolution2_update", "recover_ftb_evolution2_update")) {
+        return Invoke-FtbDeploymentAction $ActionId $Arguments
+    } elseif ($ActionId -eq "restart_minecraft_service") {
         $QuotedService = Get-PosixQuotedArgument $script:ServiceName
         $Command = @'
 if sudo -n /usr/bin/systemctl restart __SERVICE__; then

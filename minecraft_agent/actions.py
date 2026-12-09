@@ -20,11 +20,18 @@ ACTION_IDS = frozenset(
         "add_whitelist_entry",
         "remove_whitelist_entry",
         "stage_ftb_evolution2_update",
+        "deploy_ftb_evolution2_update",
+        "recover_ftb_evolution2_update",
     }
 )
 UNIT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]*\.service$")
 MINECRAFT_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_]{3,16}$")
 SSH_ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+REMOTE_HOME_PATH_PATTERN = re.compile(r"^/home(?:/[A-Za-z0-9][A-Za-z0-9._-]*)+$")
+FTB_SHA256_PATTERN = re.compile(r"^[a-f0-9]{64}$")
+FTB_TRANSACTION_PATTERN = re.compile(
+    r"^ftb2-[1-9][0-9]*-[a-f0-9]{12}-[0-9]{8}T[0-9]{6}Z$"
+)
 
 ACTION_TOOL_DEFINITIONS = [
     {
@@ -127,6 +134,16 @@ def validate_unit_name(value: Any) -> bool:
     return isinstance(value, str) and UNIT_NAME_PATTERN.fullmatch(value) is not None
 
 
+def validate_remote_home_path(value: Any) -> bool:
+    if not isinstance(value, str) or not REMOTE_HOME_PATH_PATTERN.fullmatch(value):
+        return False
+    return all(part not in (".", "..") for part in value.split("/"))
+
+
+def _paths_overlap(first: str, second: str) -> bool:
+    return first == second or first.startswith(second + "/") or second.startswith(first + "/")
+
+
 def validate_minecraft_username(value: Any) -> bool:
     return (
         isinstance(value, str)
@@ -175,6 +192,10 @@ def action_argument_denial(
         if action_id in ("add_whitelist_entry", "remove_whitelist_entry")
         else {"version", "version_id"}
         if action_id == "stage_ftb_evolution2_update"
+        else {"version", "version_id", "sha256", "transaction_id", "confirmation"}
+        if action_id == "recover_ftb_evolution2_update"
+        else {"version", "version_id", "sha256", "confirmation"}
+        if action_id == "deploy_ftb_evolution2_update"
         else set()
     )
     if not isinstance(arguments, dict) or set(arguments) != expected:
@@ -198,6 +219,49 @@ def action_argument_denial(
             return (
                 "invalid_ftb_version",
                 "Staging requires an exact FTB release name and a positive version ID.",
+            )
+    if action_id in (
+        "deploy_ftb_evolution2_update",
+        "recover_ftb_evolution2_update",
+    ):
+        version_id = arguments.get("version_id")
+        sha256 = arguments.get("sha256")
+        if (
+            not validate_ftb_version(arguments.get("version"))
+            or isinstance(version_id, bool)
+            or not isinstance(version_id, int)
+            or not 1 <= version_id <= 2_147_483_647
+            or not isinstance(sha256, str)
+            or FTB_SHA256_PATTERN.fullmatch(sha256) is None
+        ):
+            return (
+                "invalid_ftb_candidate",
+                "Deployment requires an exact release, positive version ID, and SHA-256.",
+            )
+        if action_id == "recover_ftb_evolution2_update":
+            transaction_id = arguments.get("transaction_id")
+            expected_prefix = f"ftb2-{version_id}-{sha256[:12]}-"
+            if (
+                not isinstance(transaction_id, str)
+                or not FTB_TRANSACTION_PATTERN.fullmatch(transaction_id)
+                or not transaction_id.startswith(expected_prefix)
+            ):
+                return (
+                    "invalid_ftb_transaction",
+                    "Recovery requires the exact transaction ID for this version and SHA-256.",
+                )
+            expected_confirmation = (
+                f"ROLLBACK FTB EVO2 {arguments['version']} {version_id} "
+                f"SHA256:{sha256} TRANSACTION:{transaction_id}"
+            )
+        else:
+            expected_confirmation = (
+                f"DEPLOY FTB EVO2 {arguments['version']} {version_id} SHA256:{sha256}"
+            )
+        if arguments.get("confirmation") != expected_confirmation:
+            return (
+                "missing_direct_confirmation",
+                "The exact candidate confirmation phrase must be supplied by the direct console workflow.",
             )
     return None
 
@@ -269,6 +333,53 @@ def action_policy_denial(
             return (
                 "backup_unit_conflicts_with_server",
                 "MINECRAFT_BACKUP_UNIT must be distinct from MINECRAFT_SERVICE_NAME.",
+            )
+    if action_id in (
+        "deploy_ftb_evolution2_update",
+        "recover_ftb_evolution2_update",
+    ):
+        server_root = environment.get("MINECRAFT_SERVER_ROOT", "")
+        backup_root = environment.get("MINECRAFT_BACKUP_ROOT", "")
+        update_root = environment.get("MINECRAFT_UPDATE_REMOTE_ROOT", "")
+        if not validate_remote_home_path(server_root):
+            return (
+                "invalid_server_root",
+                "Set MINECRAFT_SERVER_ROOT to a safe absolute server directory under /home.",
+            )
+        if not validate_remote_home_path(backup_root):
+            return (
+                "invalid_backup_root",
+                "Set MINECRAFT_BACKUP_ROOT to a safe absolute backup directory under /home.",
+            )
+        if not validate_remote_home_path(update_root):
+            return (
+                "invalid_update_root",
+                "Set MINECRAFT_UPDATE_REMOTE_ROOT to a safe absolute directory under /home.",
+            )
+        if (
+            _paths_overlap(server_root, backup_root)
+            or _paths_overlap(server_root, update_root)
+            or _paths_overlap(backup_root, update_root)
+        ):
+            return (
+                "conflicting_update_paths",
+                "Server, backup, and update roots must be separate, non-overlapping directories.",
+            )
+        port = environment.get("MINECRAFT_SERVER_PORT", "25565")
+        if not isinstance(port, str) or not re.fullmatch(r"[0-9]{1,5}", port):
+            return (
+                "invalid_server_port",
+                "MINECRAFT_SERVER_PORT must be an integer from 1 to 65535.",
+            )
+        if not 1 <= int(port) <= 65535:
+            return (
+                "invalid_server_port",
+                "MINECRAFT_SERVER_PORT must be an integer from 1 to 65535.",
+            )
+        if not validate_unit_name(environment.get("MINECRAFT_SERVICE_NAME")):
+            return (
+                "invalid_service_unit",
+                "MINECRAFT_SERVICE_NAME must be a valid systemd .service unit name.",
             )
     if action_id in ("add_whitelist_entry", "remove_whitelist_entry"):
         rcon_denial = rcon_configuration_denial(environment)

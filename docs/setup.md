@@ -58,11 +58,13 @@ Set these variables in the local shell before running the CLI:
 ```powershell
 $env:MINECRAFT_SSH_ALIAS = "your-existing-ssh-config-alias"
 $env:MINECRAFT_SERVER_ROOT = "/home/your-user/your-server"
-$env:MINECRAFT_BACKUP_ROOT = "/home/your-user"
+$env:MINECRAFT_BACKUP_ROOT = "/home/your-user/ftb-rollback"
 $env:MINECRAFT_SERVICE_NAME = "your-minecraft.service"
 ```
 
-The two paths must be absolute paths beneath `/home` with simple path segments.
+The paths must be absolute paths beneath `/home` with simple path segments.
+For FTB deployment, server, backup, and update roots must be disjoint; the
+update root must also share a filesystem with the server root.
 The health observation requires a valid systemd service unit name. The adapter
 uses fixed observation commands plus separately gated fixed action IDs, and
 requires an explicit SSH alias. Set `MINECRAFT_POWERSHELL_EXECUTABLE` only if
@@ -94,6 +96,11 @@ $env:MINECRAFT_ALLOWED_ACTIONS = "restart_minecraft_service"
 # Optional: enable exact-version local FTB installer staging only.
 # $env:MINECRAFT_ALLOWED_ACTIONS = "stage_ftb_evolution2_update"
 # $env:MINECRAFT_UPDATE_STAGING_ROOT = "$env:LOCALAPPDATA\MinecraftAgent\ftb-staging"
+
+# Optional: enable the console-only FTB deployment or transaction recovery.
+# $env:MINECRAFT_ALLOWED_ACTIONS = "deploy_ftb_evolution2_update"
+# $env:MINECRAFT_UPDATE_REMOTE_ROOT = "/home/your-user/ftb-updates"
+# $env:MINECRAFT_ALLOWED_ACTIONS = "recover_ftb_evolution2_update"
 
 # Optional absolute local path; default is under LOCALAPPDATA (or ~/.local/state).
 # $env:MINECRAFT_ACTION_AUDIT_PATH = "$env:LOCALAPPDATA\MinecraftAgent\action-audit.jsonl"
@@ -148,7 +155,7 @@ closed with setup guidance; no server action is attempted.
 Whitelist changes are audited by action ID and outcome only; usernames and the
 RCON password are not written to the audit file.
 
-## FTB Evolution 2 update discovery and staging
+## FTB Evolution 2 update discovery, staging, and deployment
 
 The read-only `discover_ftb_evolution2_versions` tool and
 `--discover-ftb-updates` CLI command are pinned to official FTB pack ID 135.
@@ -188,21 +195,73 @@ URL or path from the model. The action is off unless its exact ID is present in
 `MINECRAFT_ALLOWED_ACTIONS`.
 
 **The staged installer is executable remote code and is not authenticated by a
-published FTB checksum or signature.** The SHA-256 in the manifest is calculated
-locally and detects later corruption; it does not prove publisher authenticity.
-The installer is stored as `.staged`, is never launched by this agent, and
-staging does not contact the configured Minecraft server or modify server
-files. Inspect the official release and installer separately before any manual
-use.
+published FTB checksum or signature.** Its SHA-256 is a local transfer
+fingerprint, not publisher proof. Deployment is console-only, exact-version,
+and disabled unless the exact action ID is locally enabled. It is never exposed
+to Ollama or run automatically.
 
-Automatic deployment is deliberately not available. The managed server's
-actual filesystem layout, backup/restore guarantees, installer side effects,
-and safe configuration/world migration policy have not been established.
-Running the FTB installer in-place could replace managed files or damage
-world/config state, and an atomic rollback cannot be promised here. There is no
-`apply` action or automatic restart. Deployment requires a separate reviewed
-procedure with a verified artifact, a tested backup/restore, explicit file
-retention/merge rules, and a health-checked rollback plan.
+After staging and reviewing the official candidate, configure separate remote
+roots. The backup root must not contain or overlap the server/update root; the
+update root must be on the server root's filesystem:
+
+```powershell
+$env:MINECRAFT_SERVER_ROOT = "/home/your-user/your-server"
+$env:MINECRAFT_BACKUP_ROOT = "/home/your-user/ftb-rollback"
+$env:MINECRAFT_UPDATE_REMOTE_ROOT = "/home/your-user/ftb-updates"
+$env:MINECRAFT_ALLOWED_ACTIONS = "deploy_ftb_evolution2_update"
+.\dist\MinecraftAgent.exe --deploy-ftb-update 1.12.0 100663
+```
+
+Use the exact version and paired ID from discovery. The CLI re-fetches FTB
+metadata, validates the staged manifest, installer size/hash/ELF architecture,
+and displays a plan with the source URL, exact candidate, local SHA-256,
+target, backup/preservation scope, and restart/health plan. Read the plan and
+type the exact candidate-specific confirmation phrase shown. A mismatch or
+cancellation sends no deployment action. The SHA-256 detects transfer/local
+corruption only; it does not authenticate FTB. The installer remains a
+supply-chain risk because the inspected official metadata has no checksum or
+signature.
+
+Remote preflight checks path containment and overlap, ownership, permissions,
+free disk space, same-filesystem promotion, and noninteractive narrowly scoped
+sudo before stopping the service. The transaction stops the service, creates
+and verifies a timestamped full rollback archive, runs the official installer
+with fixed `-pack 135 -version <exact-id> -dir <stage> -auto -validate`
+arguments in a new staging directory, validates output, preserves the
+explicit data list, promotes, starts the service, and performs a bounded health
+check. This causes downtime. Promotion uses two directory renames while the
+service is stopped and is not atomic. On failure it attempts to restore the
+backup and verifies service/port health; failure to verify is reported as an
+error, never success.
+
+The preserved paths are `world/`, `world_nether/`, `world_the_end/`, the
+configured `level-name` directory and its `_nether`/`_the_end` dimensions,
+`server.properties`, `eula.txt`, `user_jvm_args.txt`, `whitelist.json`,
+`ops.json`, `banned-ips.json`, `banned-players.json`, and `usercache.json`.
+No other local files are merged into the new installation; they remain in the
+full rollback archive and must be reviewed/reapplied manually if needed.
+Upstream `config/` and `mods/` are installed fresh; old overrides there are
+not automatically merged. Upstream copies of `server.properties`, `eula.txt`,
+and `user_jvm_args.txt` are saved for comparison while the existing versions
+remain active as local overrides. Review these rules and the
+displayed preservation list before confirming.
+
+An interrupted transaction leaves its state and artifacts for explicit
+recovery; do not start a new deployment until the existing state is reviewed.
+Recovery requires the exact version, version ID, and transaction ID printed by
+the failed run, plus a separate action opt-in and typed confirmation:
+
+```powershell
+$env:MINECRAFT_ALLOWED_ACTIONS = "recover_ftb_evolution2_update"
+.\dist\MinecraftAgent.exe --recover-ftb-update 1.12.0 100663 TRANSACTION_ID
+```
+
+The SSH account must own the configured roots. It needs noninteractive `sudo
+-n` permission only for the fixed systemd stop/start operations; the installer
+runs as the SSH account. Do not grant unrestricted shell or sudo access.
+Unsafe/symlinked paths, ambiguous state, insufficient disk, or unavailable
+permissions fail closed. Deployment and recovery have not been run against a
+live server as part of this project work.
 
 Then ask a question:
 
@@ -252,18 +311,19 @@ provider.
 - A bounded backup-file inventory under the configured root.
 - Java whitelist listing over the loopback-only SSH/RCON tunnel.
 - FTB Evolution 2 official release/version discovery and opt-in local staging
-  of an exact-version installer (no installer execution or live deployment).
+  of an exact-version installer, plus separate opt-in console deployment and
+  transaction recovery.
 - Public reference text from an approved HTTPS host list; redirects are not
   followed, response size is capped, and fetched text is treated as untrusted.
 
-Other than the five opt-in actions, operations are read-only. FTB staging is
-local-only and does not update the server. Whitelist
-add/remove are limited to one validated username each. No operation changes
-modpacks or OS settings, executes arbitrary commands, or provides unrestricted
-SSH access. The optional backup action only starts a separately configured
-backup unit. The backup inventory
-is not an integrity/restore check, and player presence is not queried from the
-live server.
+Other than the seven exact opt-in action IDs, operations are read-only. FTB
+staging is local-only; deployment and recovery require a separate direct
+console confirmation and the safeguards described above. Whitelist add/remove
+are limited to one validated username each. No operation changes OS settings,
+executes arbitrary commands, or provides unrestricted SSH access. The optional
+backup action only starts a separately configured backup unit. The backup
+inventory is not an integrity/restore check, and player presence is not queried
+from the live server.
 
 Troubleshooting answers are instructed to separate observed evidence from
 hypotheses. When a public reference page is fetched and used, cite its exact

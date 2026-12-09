@@ -87,6 +87,21 @@ class FtbUpdateCliTests(unittest.TestCase):
         self.assertFalse(response["live_server_modified"])
         adapter.assert_not_called()
 
+    def test_deploy_cli_routes_to_direct_confirmation_workflow(self):
+        output = io.StringIO()
+        with patch(
+            "minecraft_agent.agent.deploy_ftb_evolution2_update",
+            return_value={"success": False, "cancelled": True},
+        ) as deploy, patch("minecraft_agent.agent.PowerShellAdapter") as adapter, patch(
+            "sys.stdout", output
+        ):
+            result = main(["--deploy-ftb-update", "1.12.0", "100663"])
+
+        self.assertEqual(result, 1)
+        deploy.assert_called_once_with("1.12.0", 100663)
+        self.assertFalse(json.loads(output.getvalue())["success"])
+        adapter.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

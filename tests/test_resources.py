@@ -15,6 +15,7 @@ class RuntimeResourceTests(unittest.TestCase):
 
         self.assertTrue((root / "minecraft_agent" / "server_adapter.ps1").is_file())
         self.assertTrue((root / "minecraft_agent" / "rcon.psm1").is_file())
+        self.assertTrue((root / "minecraft_agent" / "ftb_deploy_remote.sh").is_file())
         self.assertTrue((root / "knowledge" / "troubleshooting_reference.md").is_file())
         self.assertEqual(ADAPTER_PATH, root / "minecraft_agent" / "server_adapter.ps1")
 
@@ -22,8 +23,10 @@ class RuntimeResourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             adapter = root / "minecraft_agent" / "server_adapter.ps1"
+            remote_transaction = root / "minecraft_agent" / "ftb_deploy_remote.sh"
             knowledge = root / "knowledge" / "example.md"
             adapter.parent.mkdir()
+            remote_transaction.write_text("transaction", encoding="utf-8")
             (root / "knowledge").mkdir()
             adapter.write_text("adapter", encoding="utf-8")
             knowledge.write_text("knowledge", encoding="utf-8")

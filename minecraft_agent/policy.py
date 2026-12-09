@@ -166,6 +166,11 @@ _ARGUMENTS.update(
             else {}
         )
         for action_id in ACTION_IDS
+        if action_id
+        not in {
+            "deploy_ftb_evolution2_update",
+            "recover_ftb_evolution2_update",
+        }
     }
 )
 

@@ -28,6 +28,8 @@ REMOTE_ACTIONS = {
     "request_minecraft_backup",
     "add_whitelist_entry",
     "remove_whitelist_entry",
+    "deploy_ftb_evolution2_update",
+    "recover_ftb_evolution2_update",
 }
 
 

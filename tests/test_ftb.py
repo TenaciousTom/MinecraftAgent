@@ -76,7 +76,7 @@ class FtbDiscoveryTests(unittest.TestCase):
             result["official_releases"][0]["server_installer_url"],
             "https://api.feed-the-beast.com/v1/modpacks/public/modpack/135/1003/server/linux",
         )
-        self.assertEqual(result["update_capability"], "discovery_only")
+        self.assertEqual(result["update_capability"], "approval_gated_deployment")
         self.assertIn("no published checksum", result["limitation"])
         self.assertEqual(result["sources"], [FTB_API_URL, FTB_SERVER_FILES_URL])
         opener.open.assert_called_once()

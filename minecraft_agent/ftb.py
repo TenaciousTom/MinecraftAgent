@@ -394,10 +394,11 @@ def discover_ftb_evolution2_versions(
         "url": FTB_API_URL,
         "documentation_url": FTB_SERVER_FILES_URL,
         "sources": [FTB_API_URL, FTB_SERVER_FILES_URL],
-        "update_capability": "discovery_only",
+        "update_capability": "approval_gated_deployment",
         "limitation": (
-            "FTB documents a versioned Linux server-installer endpoint, but the "
-            "installer artifact has no published checksum in the inspected official "
-            "metadata. No installer is downloaded or run, and no server files are changed."
+            "This discovery request is read-only. Deployment is a separate "
+            "console-only action requiring an exact staged candidate and typed "
+            "confirmation. FTB's inspected metadata has no published checksum or "
+            "signature; the local installer fingerprint is not publisher authentication."
         ),
     }

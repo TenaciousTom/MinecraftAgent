@@ -7,6 +7,7 @@ ROOT = Path(SPECPATH)
 datas = [
     (str(ROOT / "minecraft_agent" / "server_adapter.ps1"), "minecraft_agent"),
     (str(ROOT / "minecraft_agent" / "rcon.psm1"), "minecraft_agent"),
+    (str(ROOT / "minecraft_agent" / "ftb_deploy_remote.sh"), "minecraft_agent"),
 ]
 for data_directory in ("knowledge", "playbooks", "references"):
     source = ROOT / data_directory
